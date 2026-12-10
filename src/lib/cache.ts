@@ -1,9 +1,11 @@
 export class Cache<T = unknown> {
   private store = new Map<string, { value: T; expires: number }>();
   private readonly ttl: number;
+  private readonly maxEntries: number;
 
-  constructor(ttlMs: number) {
+  constructor(ttlMs: number, maxEntries = 500) {
     this.ttl = ttlMs;
+    this.maxEntries = maxEntries;
   }
 
   get(key: string): T | undefined {
@@ -18,6 +20,11 @@ export class Cache<T = unknown> {
 
   set(key: string, value: T): void {
     this.evictStale();
+    if (this.store.size >= this.maxEntries && !this.store.has(key)) {
+      // Oldest-first eviction: Map iterates in insertion order.
+      const oldest = this.store.keys().next();
+      if (!oldest.done) this.store.delete(oldest.value);
+    }
     this.store.set(key, { value, expires: Date.now() + this.ttl });
   }
 
@@ -49,6 +56,7 @@ export class PersistentCache<T = unknown> {
   private storeName: string;
   private db: IDBDatabase | null = null;
   private ready: Promise<void>;
+  private maxEntries = 2000;
 
   constructor(dbName = "wikifix-cache", storeName = "api-cache") {
     this.dbName = dbName;
@@ -69,9 +77,36 @@ export class PersistentCache<T = unknown> {
       };
       request.onsuccess = () => {
         this.db = request.result;
+        // Bulk-delete expired entries on startup — the store would otherwise grow unbounded
+        this.pruneExpired().catch(() => { /* pruning failure is non-fatal */ });
         resolve();
       };
       request.onerror = () => { this.db = null; resolve(); };
+    });
+  }
+
+  /** Delete all expired entries using the expires index (bulk eviction). */
+  private async pruneExpired(): Promise<void> {
+    const db = this.db;
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(this.storeName, "readwrite");
+        const store = tx.objectStore(this.storeName);
+        const index = store.index("expires");
+        const request = index.openCursor(IDBKeyRange.upperBound(Date.now()));
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (cursor) {
+            cursor.delete();
+            cursor.continue();
+          } else {
+            resolve();
+          }
+        };
+        request.onerror = () => resolve();
+        tx.onerror = () => resolve();
+      } catch { resolve(); }
     });
   }
 
@@ -103,11 +138,59 @@ export class PersistentCache<T = unknown> {
     await this.ready;
     const db = this.db;
     if (!db) return;
-    return new Promise((resolve) => {
+    await new Promise<void>((resolve) => {
       try {
         const tx = db.transaction(this.storeName, "readwrite");
         tx.objectStore(this.storeName).put({ key, value, expires: Date.now() + ttlMs } as IndexedDbEntry<T>);
         tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch { resolve(); }
+    });
+    // Size cap: without it months of use accumulate entries until quota errors.
+    // Evict the oldest-expiring 20% once over the limit.
+    try {
+      if ((await this.count()) > this.maxEntries) {
+        await this.evictOldest(Math.ceil(this.maxEntries / 5));
+      }
+    } catch { /* eviction failure is non-fatal */ }
+  }
+
+  /** Total entry count (including expired-but-unpruned entries). */
+  async count(): Promise<number> {
+    await this.ready;
+    const db = this.db;
+    if (!db) return 0;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(this.storeName, "readonly");
+        const request = tx.objectStore(this.storeName).count();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(0);
+      } catch { resolve(0); }
+    });
+  }
+
+  /** Delete the `count` oldest-expiring entries via the expires index. */
+  private async evictOldest(count: number): Promise<void> {
+    const db = this.db;
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(this.storeName, "readwrite");
+        const index = tx.objectStore(this.storeName).index("expires");
+        let deleted = 0;
+        const request = index.openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (cursor && deleted < count) {
+            cursor.delete();
+            deleted++;
+            cursor.continue();
+          } else {
+            resolve();
+          }
+        };
+        request.onerror = () => resolve();
         tx.onerror = () => resolve();
       } catch { resolve(); }
     });

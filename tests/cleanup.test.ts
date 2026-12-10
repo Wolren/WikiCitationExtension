@@ -977,4 +977,23 @@ describe("cleanupCitation - new rules", () => {
     expect(result.renameParams?.["work"]).toBe("website");
     expect(result.renameParams?.["place"]).toBe("location");
   });
+
+  it("normalizes multiple ISSNs", () => {
+    const { params, changes } = cleanupCitation({ issn: "12345678; 9876543X", title: "T" });
+    expect(params.issn).toBe("1234-5678; 9876-543X");
+    expect(changes).toContain("issn-normalized");
+  });
+
+  it("deletes dates that cannot exist on the calendar", () => {
+    const named = cleanupCitation({ date: "31 February 2024", title: "T" });
+    expect(named.params.date).toBeUndefined();
+    expect(named.changes).toContain("invalid-day");
+
+    const iso = cleanupCitation({ date: "2024-02-31", title: "T" });
+    expect(iso.params.date).toBeUndefined();
+    expect(iso.changes).toContain("invalid-day");
+
+    const leap = cleanupCitation({ date: "29 February 2024", title: "T" });
+    expect(leap.params.date).toBe("29 February 2024");
+  });
 });

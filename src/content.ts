@@ -1,11 +1,11 @@
 import { findCitations, parseParams, generateRefName, detectCitationType } from "./lib/wikitext";
 import { expandCitation } from "./lib/expand";
-import { cleanupCitation, cleanupCitationBody, addArchiveUrls } from "./lib/cleanup";
+import { cleanupCitation, cleanupCitationBody, addArchiveUrls, fixUrlScheme } from "./lib/cleanup";
 import { normalizeDate } from "./lib/dates";
 import { normalizeSpacing, sortParams } from "./lib/spacing";
 import { generateDiff } from "./lib/diff";
 import { convertToSfn, type SfnOptions } from "./lib/sfn";
-import { processAuthors } from "./lib/authors";
+import { processAuthors, removeBracketAware } from "./lib/authors";
 import { setApiKeys, fetchCrossrefAuthors, searchNCBIPmid, searchNCBIPmc, fetchSemanticScholar, fetchOpenAlex, saveWayback, editPage, setCacheConfig } from "./lib/api";
 import { decrypt, isEncrypted } from "./lib/crypto";
 import type { StorageSettings, Citation, ProgressCallback, ProcessResult, ProcessStats, ProcessingError } from "./lib/types";
@@ -281,10 +281,6 @@ export async function fixLocally(settings: StorageSettings): Promise<void> {
   showDiffPanel(fixed, diff, title, stats, apiBase, errors);
 }
 
-function moduleEnabled(modules: string, name: string): boolean {
-  return modules.split(",").map(m => m.trim()).includes(name);
-}
-
 const BATCH_SIZE = 10;
 
 export async function processWikitext(
@@ -300,7 +296,7 @@ export async function processWikitext(
   });
   setCacheConfig(
     settings.cache_ttl_hours || 168,
-    settings.max_retries ?? 2
+    settings.max_retries ?? 0
   );
 
   if (signal?.aborted) return { text, stats: createEmptyStats(), aborted: true, errors: [] };
@@ -326,6 +322,9 @@ export async function processWikitext(
   let mods = settings.modules || DEFAULT_MODULES;
   const disabledMods = getDisabledModules(wiki);
   mods = mods.split(',').map(m => m.trim()).filter(m => !disabledMods.includes(m)).join(',');
+  // Parsed once: the old moduleEnabled() re-split this CSV on every check,
+  // roughly 10x per citation.
+  const modsSet = new Set(mods.split(',').map(m => m.trim()).filter(Boolean));
   const refNamesEnabled = settings.auto_update || settings.ref_names;
   const usedRefNames = new Set<string>();
 
@@ -349,7 +348,7 @@ export async function processWikitext(
     const dataResults = await Promise.allSettled(
       batch.map(async (citation, batchIdx) => {
         try {
-          return await processCitationData(citation, settings, mods, signal);
+          return await processCitationData(citation, settings, modsSet, signal);
         } catch (e) {
           const msg = (e as Error)?.message || String(e);
           console.error("[WikiCitationExtension] Error processing citation:", e);
@@ -363,8 +362,9 @@ export async function processWikitext(
     // Phase 2: Sequential — build replacements with refNames
     for (let i = 0; i < dataResults.length; i++) {
       const dataResult = dataResults[i];
+      // Rejected promises were already counted as errors in phase 1's catch.
+      // A fulfilled null is an abort or a skipped citation — not an error.
       if (dataResult.status !== 'fulfilled' || !dataResult.value) {
-        stats.errors++;
         continue;
       }
 
@@ -419,7 +419,7 @@ export async function processWikitext(
     result = result.slice(0, r.start) + r.replacement + result.slice(r.end);
   }
 
-  if (moduleEnabled(mods, "sfn")) {
+  if (modsSet.has("sfn")) {
     const sfnOpts: SfnOptions = {};
     if (settings.sfn_page_conflict) sfnOpts.pageConflict = settings.sfn_page_conflict;
     result = convertToSfn(result, sfnOpts);
@@ -452,7 +452,7 @@ interface ProcessedData {
 async function processCitationData(
   citation: Citation,
   settings: StorageSettings,
-  mods: string,
+  mods: Set<string>,
   signal?: AbortSignal
 ): Promise<ProcessedData | null> {
   if (signal?.aborted) return null;
@@ -460,6 +460,11 @@ async function processCitationData(
   let changed = false;
   let newTemplateType: string | null = null;
   const removedKeys: string[] = [];
+  // Reused across stages: what expand already fetched (H1) and which NCBI
+  // lookups it already attempted (H2), so later stages skip duplicates.
+  let expandAuthors: [string, string][] | null = null;
+  let expandLookedUpPmid = false;
+  let expandLookedUpPmc = false;
 
   const meta: CitationMeta = {
     expanded: false, cleaned: false, archived: false,
@@ -471,18 +476,22 @@ async function processCitationData(
     changed = true;
   }
 
-  if (moduleEnabled(mods, "expand") && !_isOffline) {
+  if (mods.has("expand") && !_isOffline) {
     if (signal?.aborted) return null;
     const exp = await expandCitation(citation, {
       templateType: citation.template,
       force: settings.force,
       mode: settings.force ? "force" : "incremental",
-    });
+    }, signal);
     if (settings.force || exp.changes.length > 0) {
       params = exp.params;
       changed = true;
       if (exp.changes.length > 0) meta.expanded = true;
     }
+    // Stage handoff: reuse the author list and skip NCBI lookups expand ran.
+    expandAuthors = exp.crossrefAuthors ?? null;
+    expandLookedUpPmid = !!exp.lookedUpPmid;
+    expandLookedUpPmc = !!exp.lookedUpPmc;
     const templateHint = params["_template_hint"];
     if (templateHint) {
       delete params["_template_hint"];
@@ -490,7 +499,7 @@ async function processCitationData(
     }
   }
 
-  if (moduleEnabled(mods, "cleanup")) {
+  if (mods.has("cleanup")) {
     const cl = cleanupCitation(params, { templateType: templateTypeFor(citation.template), force: settings.force });
     if (cl.changes.length > 0 || (cl.renameParams && Object.keys(cl.renameParams).length > 0)) {
       changed = true;
@@ -508,9 +517,18 @@ async function processCitationData(
       if (cl.changes.length > 0) meta.cleaned = true;
       if (cl.removedKeys) removedKeys.push(...cl.removedKeys);
     }
+    // HTTPS upgrade / missing-scheme fix — the setting exists, the function was never wired in
+    if (settings.upgrade_https !== false) {
+      const schemeChanges: string[] = [];
+      fixUrlScheme(params, schemeChanges);
+      if (schemeChanges.length > 0) {
+        changed = true;
+        meta.cleaned = true;
+      }
+    }
   }
 
-  if (moduleEnabled(mods, "authors")) {
+  if (mods.has("authors")) {
     const body = formatBody(params);
     const authorOpts: Parameters<typeof processAuthors>[1] = {
       style: (settings.author_style as "normal" | "vancouver") || "normal",
@@ -518,7 +536,11 @@ async function processCitationData(
       force: settings.force,
       skipOrgAuthors: settings.skip_org_authors ?? true,
     };
-    if (settings.refresh_authors && params["doi"] && !_isOffline) {
+    if (!authorOpts.fullNames && expandAuthors) {
+      // Expand already holds this DOI's Crossref author list: reuse it instead
+      // of re-hitting the identical URL.
+      authorOpts.fullNames = expandAuthors;
+    } else if (settings.refresh_authors && params["doi"] && !_isOffline) {
       if (signal?.aborted) return null;
       const fetched = await fetchCrossrefAuthors(params["doi"], signal);
       if (fetched) authorOpts.fullNames = fetched;
@@ -545,7 +567,7 @@ async function processCitationData(
     }
   }
 
-  if (moduleEnabled(mods, "dates") && (params["date"] || params["access-date"] || params["archive-date"] || settings.force)) {
+  if (mods.has("dates") && (params["date"] || params["access-date"] || params["archive-date"] || settings.force)) {
     // Normalize the main date field
     if (params["date"]) {
       const norm = normalizeDate(params["date"]);
@@ -574,44 +596,56 @@ async function processCitationData(
     meta.cleaned = true;
   }
 
-  if (moduleEnabled(mods, "ids") && params["doi"] && !_isOffline) {
+  if (mods.has("ids") && params["doi"] && !_isOffline) {
     if (signal?.aborted) return null;
     const doi = params["doi"];
     const toFetch = (settings.ids_to_fetch || "pmid,pmc,s2cid,qid").split(",").map(s => s.trim());
 
+    // Skip lookups that cannot fill anything: IDs already present, or NCBI
+    // searches the expand stage already attempted (a miss there would repeat
+    // the byte-identical esearch here). pmc needs a pmid to search with.
+    const wantPmid = toFetch.includes("pmid") && !params["pmid"] && !expandLookedUpPmid;
+    const wantS2cid = toFetch.includes("s2cid") && !params["s2cid"];
+    const wantQid = toFetch.includes("qid") && !params["qid"];
+    const wantPmc = toFetch.includes("pmc") && !params["pmc"] && !!params["pmid"] && !expandLookedUpPmc;
+
     // Phase 1: parallel — pmid, s2cid, qid are independent (all use doi)
-    const [pmidResult, ssResult, oaResult] = await Promise.all([
-      toFetch.includes("pmid") && !params["pmid"] ? searchNCBIPmid(doi, signal) : Promise.resolve(null),
-      toFetch.includes("s2cid") && !params["s2cid"] ? fetchSemanticScholar(doi, signal) : Promise.resolve(null),
-      toFetch.includes("qid") && !params["qid"] ? fetchOpenAlex(doi, signal) : Promise.resolve(null),
-    ]);
-    if (pmidResult) { params["pmid"] = pmidResult; changed = true; meta.enrichedIds = true; }
-    if (ssResult?.externalIds?.CorpusId) { params["s2cid"] = ssResult.externalIds.CorpusId; changed = true; meta.enrichedIds = true; }
-    if (oaResult?.ids?.wikidata) {
-      const qid = oaResult.ids.wikidata.split("/").pop();
-      if (qid) { params["qid"] = qid; changed = true; meta.enrichedIds = true; }
+    if (wantPmid || wantS2cid || wantQid) {
+      const [pmidResult, ssResult, oaResult] = await Promise.all([
+        wantPmid ? searchNCBIPmid(doi, signal) : Promise.resolve(null),
+        wantS2cid ? fetchSemanticScholar(doi, signal) : Promise.resolve(null),
+        wantQid ? fetchOpenAlex(doi, signal) : Promise.resolve(null),
+      ]);
+      if (pmidResult) { params["pmid"] = pmidResult; changed = true; meta.enrichedIds = true; }
+      if (ssResult?.externalIds?.CorpusId) { params["s2cid"] = ssResult.externalIds.CorpusId; changed = true; meta.enrichedIds = true; }
+      if (oaResult?.ids?.wikidata) {
+        const qid = oaResult.ids.wikidata.split("/").pop();
+        if (qid) { params["qid"] = qid; changed = true; meta.enrichedIds = true; }
+      }
     }
 
     // Phase 2: pmc depends on pmid
-    if (toFetch.includes("pmc") && !params["pmc"]) {
-      const pmc = await searchNCBIPmc(params["pmid"] || "", signal);
+    if (wantPmc && params["pmid"]) {
+      const pmc = await searchNCBIPmc(params["pmid"], signal);
       if (pmc) { params["pmc"] = pmc; changed = true; meta.enrichedIds = true; }
     }
   }
 
-  if (moduleEnabled(mods, "archive") && !_isOffline) {
-    const arc = await addArchiveUrls(params, !!settings.force_archive_all);
+  if (mods.has("archive") && !_isOffline) {
+    const arc = await addArchiveUrls(params, !!settings.force_archive_all, signal);
     if (arc.changes.length > 0) {
       params = arc.params;
       changed = true;
       meta.archived = true;
-      if (settings.create_archive && params.url) {
+      if (settings.create_archive && params.url && !signal?.aborted) {
+        // Fire-and-forget by design (the 1/sec limiter serializes saves), but
+        // never queue new saves after the user cancelled.
         saveWayback(params.url, signal);
       }
     }
   }
 
-  if (moduleEnabled(mods, "dates") && params["archive-date"]) {
+  if (mods.has("dates") && params["archive-date"]) {
     const ad = params["archive-date"];
     const adNorm = ad.replace(/^(\d{4})(\d{2})(\d{2}).*$/, "$1-$2-$3");
     if (adNorm !== ad) {
@@ -622,7 +656,7 @@ async function processCitationData(
   }
 
   // ── CS2 → CS1 conversion: {{citation}} → {{cite xxx}} ────────────────
-  if (moduleEnabled(mods, "cs2tocs1") && citation.template === "citation" && settings.citation_style === "cs1") {
+  if (mods.has("cs2tocs1") && citation.template === "citation" && settings.citation_style === "cs1") {
     const detected = detectCitationType(params);
     if (detected.new) {
       newTemplateType = detected.new;
@@ -650,7 +684,7 @@ async function processCitationData(
     }
   }
 
-  if (moduleEnabled(mods, "sort")) {
+  if (mods.has("sort")) {
     const sorted = sortParams(params);
     const sortedKeys = Object.keys(sorted);
     const origKeys = Object.keys(params);
@@ -679,9 +713,11 @@ function buildReplacementFromData(
   } else if (data.changed) {
     body = buildPreservedBody(citation, data.params);
     if (data.removedKeys) {
+      // Bracket-aware removal — values may contain nested templates with pipes
       for (const k of data.removedKeys) {
-        body = body.replace(new RegExp(`\\|\\s*${escapeRe(k)}\\s*=\\s*[^|]+`), "").replace(/\s{2,}/g, " ").trim();
+        body = removeBracketAware(body, k);
       }
+      body = body.replace(/\s{2,}/g, " ").trim();
     }
   } else {
     return null;

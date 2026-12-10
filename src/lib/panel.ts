@@ -754,10 +754,20 @@ export function showDiffPanel(fixed: string, diff: string, title: string, stats?
     <div style="margin-bottom:8px;max-height:400px;overflow-y:auto">${diffHtml}</div>
     <div class="wikifix-actions">
       ${saveBtn}
-      <button class="wikifix-btn wikifix-btn-primary" onclick="navigator.clipboard.writeText(${JSON.stringify(fixed)}).then(t=>{this.textContent='${t("copiedToClipboard")}'})">${WAND_ICON} ${t("btnCopyWikitext")}</button>
+      <button class="wikifix-btn wikifix-btn-primary" id="wikifix-copy">${WAND_ICON} ${t("btnCopyWikitext")}</button>
       <a href="${link}" target="_blank" class="wikifix-btn wikifix-btn-primary">${WAND_ICON} ${t("btnOpenEditor")}</a>
     </div>`;
   show(true);
+  // Copy button is wired via addEventListener — wikitext in an inline onclick
+  // attribute would break on any quote and allow attribute injection
+  const copyBtn = document.getElementById("wikifix-copy") as HTMLButtonElement | null;
+  if (copyBtn) {
+    copyBtn.addEventListener("click", () => {
+      navigator.clipboard.writeText(fixed)
+        .then(() => { copyBtn.textContent = t("copiedToClipboard"); })
+        .catch(() => { /* clipboard unavailable */ });
+    });
+  }
   if (apiBase) {
     const saveButton = document.getElementById("wikifix-save-api") as HTMLButtonElement | null;
     if (saveButton) {

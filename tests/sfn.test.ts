@@ -667,4 +667,25 @@ describe("convertToSfn", () => {
     // Eve ref reuses with sup should produce sfns with p=167-168
     expect(result).toContain("{{sfn|Eve|2024|p=167-168}}");
   });
+
+  it("leaves cite templates inside HTML comments untouched", () => {
+    const input = `Text.<ref name="x">{{cite journal |last=Smith |first=John |date=2020 |title=T |journal=J}}</ref>{{rp|5}}\n` +
+      `<!-- commented-out ref: <ref name="ghost">{{cite journal |last=Ghost |first=G |date=2019 |title=G |journal=GJ}}</ref> -->\n` +
+      `<ref name="ghost" />`;
+    const result = convertToSfn(input);
+    // Live ref converts to sfn
+    expect(result).toContain("{{sfn|Smith|2020|p=5}}");
+    // Comment stays byte-identical — no sfn generated from the commented citation
+    expect(result).toContain("<!-- commented-out ref: <ref name=\"ghost\">{{cite journal |last=Ghost |first=G |date=2019 |title=G |journal=GJ}}</ref> -->");
+    expect(result).not.toContain("{{sfn|Ghost|2019");
+  });
+
+  it("leaves cite templates inside <nowiki> untouched", () => {
+    const input = `<ref>{{cite web |last=Smith |first=JA |title=Foo |year=2020}}</ref>{{rp|p=15}}\n` +
+      `<nowiki>{{cite journal |last=Raw |first=R |date=2018 |title=R |journal=RJ}}</nowiki>`;
+    const result = convertToSfn(input);
+    expect(result).toContain("{{sfn|Smith|2020|p=15}}");
+    expect(result).toContain("<nowiki>{{cite journal |last=Raw |first=R |date=2018 |title=R |journal=RJ}}</nowiki>");
+    expect(result).not.toContain("{{sfn|Raw|2018");
+  });
 });

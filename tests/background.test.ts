@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const mockTabsQuery = vi.fn();
 const mockTabsSendMessage = vi.fn();
@@ -54,5 +54,49 @@ describe("background service worker", () => {
   it("handles tabs query rejection gracefully", async () => {
     mockTabsQuery.mockRejectedValue(new Error("permission denied"));
     await expect(addListenerCallback!({ type: "getWikiVariant" })).rejects.toThrow("permission denied");
+  });
+});
+
+describe("apiFetch proxy", () => {
+  const mockFetch = vi.fn();
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    globalThis.fetch = mockFetch;
+  });
+
+  it("fetches from the background and returns a serializable response", async () => {
+    mockFetch.mockResolvedValue(new Response("{\"ok\":true}", { status: 200, headers: { "Retry-After": "5" } }));
+    const result = await addListenerCallback!({
+      type: "apiFetch", id: "r1", url: "https://api.crossref.org/works/10.1000/x", options: {},
+    });
+    expect(mockFetch).toHaveBeenCalledWith(
+      "https://api.crossref.org/works/10.1000/x",
+      expect.objectContaining({ signal: expect.anything() })
+    );
+    expect(result).toMatchObject({ ok: true, status: 200 });
+    expect(result.body).toBe('{"ok":true}');
+    expect(result.headers["retry-after"]).toBe("5");
+  });
+
+  it("returns status 0 on network failure", async () => {
+    mockFetch.mockRejectedValue(new Error("network down"));
+    const result = await addListenerCallback!({ type: "apiFetch", id: "r2", url: "https://api.example.org/x", options: {} });
+    expect(result).toMatchObject({ ok: false, status: 0 });
+    expect(result.statusText).toContain("network down");
+  });
+
+  it("aborts a pending request by id", async () => {
+    mockFetch.mockImplementation((_url: string, opts: { signal?: AbortSignal }) => {
+      return new Promise((_resolve, reject) => {
+        opts.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    const promise = addListenerCallback!({ type: "apiFetch", id: "r3", url: "https://api.example.org/x", options: {} });
+    await new Promise(r => setTimeout(r, 0)); // let the handler register the controller
+    const abortResult = addListenerCallback!({ type: "apiAbort", id: "r3" });
+    expect(abortResult).toBeUndefined();
+    const result = await promise;
+    expect(result).toMatchObject({ ok: false, status: 0 });
   });
 });

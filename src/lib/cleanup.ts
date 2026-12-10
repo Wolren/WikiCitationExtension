@@ -1,5 +1,6 @@
 import { checkWayback, headUrl } from "./api";
 import { detectCitationType } from "./wikitext";
+import { isValidCalendarDate, monthIndex } from "./dates";
 import { hyphenate } from "isbn3";
 
 const TYPO_MAP: Record<string, string> = {
@@ -155,9 +156,23 @@ function fixTypos(p: Record<string, string>, changes: string[]): void {
 
 function normalizeIssn(p: Record<string, string>, changes: string[]): void {
   if (!p.issn) return;
-  const clean = p.issn.replace(/-/g, "");
-  if (/^\d{7}[\dX]$/i.test(clean)) {
-    p.issn = clean.slice(0, 4) + "-" + clean.slice(4);
+  // Handle one or more ISSNs ("1234-5678" or "1234-5678; 9876-5432")
+  const tokens = p.issn.split(/[;,]/).map(t => t.trim()).filter(Boolean);
+  if (tokens.length === 0) { delete p.issn; changes.push("removed-invalid-issn"); return; }
+  const normed: string[] = [];
+  let allValid = true;
+  for (const t of tokens) {
+    const clean = t.replace(/-/g, "");
+    if (/^\d{7}[\dX]$/i.test(clean)) {
+      normed.push(clean.slice(0, 4) + "-" + clean.slice(4));
+    } else {
+      allValid = false;
+      break;
+    }
+  }
+  if (allValid) {
+    const joined = normed.join("; ");
+    if (joined !== p.issn) { p.issn = joined; changes.push("issn-normalized"); }
   } else {
     delete p.issn;
     changes.push("removed-invalid-issn");
@@ -405,14 +420,26 @@ function checkAuthorNames(p: Record<string, string>, changes: string[]): void {
 function validateDateRanges(p: Record<string, string>, changes: string[]): void {
   const dateStr = p.date || "";
   if (!dateStr) return;
+  // ISO form (YYYY-MM-DD) — reject impossible calendar dates
+  const isoM = dateStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoM) {
+    const y = parseInt(isoM[1], 10), m = parseInt(isoM[2], 10), d = parseInt(isoM[3], 10);
+    if (!isValidCalendarDate(y, m, d)) { changes.push("invalid-day"); delete p.date; return; }
+  }
   const monthM = dateStr.match(/^(\d{1,2})\s+(\w+)\s+(\d{4})$/);
   const monthFirstM = dateStr.match(/^(\w+)\s+(\d{1,2}),?\s+(\d{4})$/);
   if (monthM) {
     const day = parseInt(monthM[1], 10);
-    if (day < 1 || day > 31) { changes.push("invalid-day"); delete p.date; }
+    const mIdx = monthIndex(monthM[2]);
+    if (day < 1 || day > 31 || (mIdx !== null && !isValidCalendarDate(parseInt(monthM[3], 10), mIdx, day))) {
+      changes.push("invalid-day"); delete p.date;
+    }
   } else if (monthFirstM) {
     const day = parseInt(monthFirstM[2], 10);
-    if (day < 1 || day > 31) { changes.push("invalid-day"); delete p.date; }
+    const mIdx = monthIndex(monthFirstM[1]);
+    if (day < 1 || day > 31 || (mIdx !== null && !isValidCalendarDate(parseInt(monthFirstM[3], 10), mIdx, day))) {
+      changes.push("invalid-day"); delete p.date;
+    }
   }
   const yearM = dateStr.match(/(\d{4})/);
   if (yearM) {
@@ -635,7 +662,7 @@ export function detectDuplicates(citations: { params: Record<string, string> }[]
   return warnings;
 }
 
-export async function addArchiveUrls(params: Record<string, string>, forceAll: boolean): Promise<{ params: Record<string, string>; changes: string[] }> {
+export async function addArchiveUrls(params: Record<string, string>, forceAll: boolean, signal?: AbortSignal): Promise<{ params: Record<string, string>; changes: string[] }> {
   const result = { ...params };
   const changes: string[] = [];
   if (result.url) {
@@ -643,13 +670,13 @@ export async function addArchiveUrls(params: Record<string, string>, forceAll: b
     if (result["archive-url"] && result["url-status"]) return { params: result, changes };
     if (result["archive-url"]) {
       if (!result["url-status"]) {
-        const status = await headUrl(result.url);
+        const status = await headUrl(result.url, signal);
         result["url-status"] = status === null ? "live" : status < 400 ? "live" : "dead";
         changes.push("archive-added");
       }
       return { params: result, changes };
     }
-    const wayback = await checkWayback(result.url);
+    const wayback = await checkWayback(result.url, signal);
     if (wayback?.archived_snapshots?.closest?.url) {
       const snap = wayback.archived_snapshots.closest;
       result["archive-url"] = snap.url!;
@@ -658,7 +685,7 @@ export async function addArchiveUrls(params: Record<string, string>, forceAll: b
         result["archive-date"] = `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`;
       }
       if (!result["url-status"]) {
-        const status = await headUrl(result.url);
+        const status = await headUrl(result.url, signal);
         if (status === null) {
           result["url-status"] = "live";
         } else {

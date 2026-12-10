@@ -3,7 +3,9 @@ const ALGORITHM = "AES-GCM";
 const KEY_LENGTH = 256;
 const ENCRYPTED_PREFIX = "enc1:";
 
-async function getOrCreateKey(): Promise<CryptoKey> {
+let keyPromise: Promise<CryptoKey> | null = null;
+
+async function doGetOrCreateKey(): Promise<CryptoKey> {
   try {
     const raw = await browser.storage.local.get(CRYPTO_KEY_STORAGE);
     const stored = raw[CRYPTO_KEY_STORAGE] as string | undefined;
@@ -17,6 +19,21 @@ async function getOrCreateKey(): Promise<CryptoKey> {
   const exported = await crypto.subtle.exportKey("raw", key);
   await browser.storage.local.set({ [CRYPTO_KEY_STORAGE]: uint8ToHex(new Uint8Array(exported)) });
   return key;
+}
+
+/** In-flight dedup: two concurrent first-use calls share one generation.
+ *  The cache drops as soon as the promise settles, so a later call re-reads
+ *  storage (key rotation / deletion is respected). */
+function getOrCreateKey(): Promise<CryptoKey> {
+  if (!keyPromise) {
+    const p = doGetOrCreateKey();
+    keyPromise = p;
+    p.then(
+      () => { if (keyPromise === p) keyPromise = null; },
+      () => { if (keyPromise === p) keyPromise = null; }
+    );
+  }
+  return keyPromise;
 }
 
 export function isEncrypted(value: string): boolean {

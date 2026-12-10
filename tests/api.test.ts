@@ -1,10 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
-  fetchCrossref, searchCrossrefByTitle, fetchCrossrefOaStatus,
+  fetchCrossref, searchCrossrefByTitle,
   fetchOpenAlex, fetchNCBISummary, searchNCBIPmid, searchNCBIPmc,
   fetchArXiv, fetchOpenLibrary, fetchSemanticScholar,
-  fetchEuropePMC, fetchEuropePMCByDoi, fetchEuropePMCByPmid,
   headUrl, checkWayback, saveWayback, fetchEditToken, editPage,
+  fetchDataCite, fetchUnpaywall, _clearMemoryCache,
 } from "../src/lib/api";
 
 const mockFetch = vi.fn();
@@ -12,6 +12,7 @@ const mockFetch = vi.fn();
 beforeEach(() => {
   mockFetch.mockReset();
   globalThis.fetch = mockFetch;
+  _clearMemoryCache();
 });
 
 function mockOkResponse(data: unknown) {
@@ -61,20 +62,6 @@ describe("searchCrossrefByTitle", () => {
   it("returns null when no results", async () => {
     mockFetch.mockResolvedValueOnce(mockOkResponse({ message: { items: [] } }));
     const result = await searchCrossrefByTitle("Nonexistent");
-    expect(result).toBeNull();
-  });
-});
-
-describe("fetchCrossrefOaStatus", () => {
-  it("returns 'free' when OA", async () => {
-    mockFetch.mockResolvedValueOnce(mockOkResponse({ message: { "is-oa": true, DOI: "10.1000/oa1" } }));
-    const result = await fetchCrossrefOaStatus("10.1000/oa1");
-    expect(result).toBe("free");
-  });
-
-  it("returns null when not OA", async () => {
-    mockFetch.mockResolvedValueOnce(mockOkResponse({ message: { "is-oa": false, DOI: "10.1000/oa2" } }));
-    const result = await fetchCrossrefOaStatus("10.1000/oa2");
     expect(result).toBeNull();
   });
 });
@@ -183,37 +170,6 @@ describe("fetchSemanticScholar", () => {
   });
 });
 
-describe("fetchEuropePMC", () => {
-  it("fetches article by query", async () => {
-    mockFetch.mockResolvedValueOnce(mockOkResponse({ resultList: { result: [{ title: "Test PMC", journalTitle: "J Test" }] } }));
-    const result = await fetchEuropePMC("(DOI:\"10.1000/epmc1\")");
-    expect(result?.title).toBe("Test PMC");
-    expect(result?.journalTitle).toBe("J Test");
-  });
-
-  it("returns null on empty result", async () => {
-    mockFetch.mockResolvedValueOnce(mockOkResponse({ resultList: { result: [] } }));
-    const result = await fetchEuropePMC("nonexistent");
-    expect(result).toBeNull();
-  });
-});
-
-describe("fetchEuropePMCByDoi", () => {
-  it("fetches by DOI", async () => {
-    mockFetch.mockResolvedValueOnce(mockOkResponse({ resultList: { result: [{ title: "EPMC DOI" }] } }));
-    const result = await fetchEuropePMCByDoi("10.1000/epmc_doi1");
-    expect(result?.title).toBe("EPMC DOI");
-  });
-});
-
-describe("fetchEuropePMCByPmid", () => {
-  it("fetches by PMID", async () => {
-    mockFetch.mockResolvedValueOnce(mockOkResponse({ resultList: { result: [{ title: "EPMC PMID" }] } }));
-    const result = await fetchEuropePMCByPmid("12345");
-    expect(result?.title).toBe("EPMC PMID");
-  });
-});
-
 describe("headUrl", () => {
   it("returns status code", async () => {
     mockFetch.mockResolvedValueOnce(mockOkResponse(null));
@@ -264,6 +220,74 @@ describe("saveWayback", () => {
   });
 });
 
+describe("fetchDataCite", () => {
+  it("unwraps the JSON:API envelope into flat metadata", async () => {
+    mockFetch.mockResolvedValueOnce(mockOkResponse({
+      data: {
+        id: "10.5281/zenodo.123",
+        type: "dois",
+        attributes: {
+          doi: "10.5281/zenodo.123",
+          titles: [{ title: "DataCite Test" }],
+          publisher: "Zenodo",
+          publicationYear: 2024,
+          dates: [{ date: "2024-03-15", dateType: "Issued" }],
+          creators: [{ givenName: "Jane", familyName: "Doe" }],
+          language: "en",
+          types: { resourceTypeGeneral: "Dataset" },
+          container: { title: "Container J", volume: "2", issue: "3", firstPage: "10", lastPage: "20", identifier: "1234-5678", identifierType: "ISSN" },
+        },
+      },
+    }));
+    const result = await fetchDataCite("10.5281/zenodo.123");
+    expect(result?.title?.[0]).toBe("DataCite Test");
+    expect(result?.publisher).toBe("Zenodo");
+    expect(result?.publicationYear).toBe(2024);
+    expect(result?.["published-online"]?.["date-parts"]?.[0]).toEqual([2024, 3, 15]);
+    expect(result?.author?.[0]).toEqual({ given: "Jane", family: "Doe" });
+    expect(result?.type).toBe("dataset");
+    expect(result?.language).toBe("en");
+    expect(result?.["container-title"]?.[0]).toBe("Container J");
+    expect(result?.volume).toBe("2");
+    expect(result?.page).toBe("10-20");
+    expect(result?.ISSN?.[0]).toBe("1234-5678");
+  });
+
+  it("returns null for non-DataCite DOIs (404)", async () => {
+    mockFetch.mockResolvedValueOnce(mockErrorResponse(404));
+    const result = await fetchDataCite("10.1000/not-datacite");
+    expect(result).toBeNull();
+  });
+});
+
+describe("fetchUnpaywall guard", () => {
+  it("skips the call without a configured email (no placeholder, no fetch)", async () => {
+    const result = await fetchUnpaywall("10.1000/up1");
+    expect(result).toBeNull();
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("same-run memory cache", () => {
+  it("serves the second identical fetch from memory without a second HTTP call", async () => {
+    mockFetch.mockResolvedValueOnce(mockOkResponse({ message: { DOI: "10.1000/mem1", title: ["Mem"] } }));
+    const first = await fetchCrossref("10.1000/mem1");
+    const second = await fetchCrossref("10.1000/mem1");
+    expect(first?.title?.[0]).toBe("Mem");
+    expect(second?.title?.[0]).toBe("Mem");
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches HEAD statuses across duplicate URLs", async () => {
+    mockFetch.mockResolvedValueOnce(mockOkResponse(null));
+    const first = await headUrl("http://example.com/dup1");
+    const second = await headUrl("http://example.com/dup1");
+    expect(first).toBe(200);
+    expect(second).toBe(200);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("fetchEditToken", () => {
   it("returns CSRF token", async () => {
     mockFetch.mockResolvedValueOnce(mockOkResponse({ query: { tokens: { csrtoken: "abc123\\+" } } }));
@@ -305,5 +329,44 @@ describe("editPage", () => {
     mockFetch.mockResolvedValueOnce(mockErrorResponse());
     const result = await editPage("https://en.wikipedia.org/w/api.php", "Test", "content", "edit");
     expect(result).toBe(false);
+  });
+});
+
+describe("transportFetch background proxy", () => {
+  const mockSendMessage = vi.fn();
+
+  afterEach(() => {
+    delete (globalThis as { browser?: unknown }).browser;
+  });
+
+  it("routes API calls through the background when runtime messaging is available", async () => {
+    (globalThis as { browser?: unknown }).browser = {
+      runtime: { id: "test-ext", sendMessage: mockSendMessage },
+    };
+    mockSendMessage.mockResolvedValue({
+      ok: true, status: 200, statusText: "OK", headers: {},
+      body: '{"message":{"DOI":"10.1000/px","title":["Proxied"]}}',
+    });
+    const result = await fetchCrossref("10.1000/px");
+    expect(result?.title?.[0]).toBe("Proxied");
+    expect(mockSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "apiFetch", url: expect.stringContaining("10.1000%2Fpx") })
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("treats a background failure as a failed fetch (no direct fallback in extension context)", async () => {
+    (globalThis as { browser?: unknown }).browser = {
+      runtime: { id: "test-ext", sendMessage: mockSendMessage },
+    };
+    mockSendMessage.mockResolvedValue({ ok: false, status: 0, statusText: "CSP block", headers: {}, body: "" });
+    const result = await fetchCrossref("10.1000/px2");
+    expect(result).toBeNull();
+  });
+
+  it("falls back to direct fetch when runtime messaging is unavailable", async () => {
+    mockFetch.mockResolvedValueOnce(mockOkResponse({ message: { DOI: "10.1000/direct", title: ["Direct"] } }));
+    const result = await fetchCrossref("10.1000/direct");
+    expect(result?.title?.[0]).toBe("Direct");
   });
 });

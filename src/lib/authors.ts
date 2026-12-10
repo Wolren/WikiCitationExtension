@@ -155,7 +155,7 @@ function extractBracketAware(body: string, param: string): string | null {
 }
 
 /** Bracket-aware replace of a param in body */
-function removeBracketAware(body: string, param: string): string {
+export function removeBracketAware(body: string, param: string): string {
   const re = new RegExp(`\\|\\s*${escapeRe(param)}\\s*=\\s*`, "i");
   const m = re.exec(body);
   if (!m) return body;

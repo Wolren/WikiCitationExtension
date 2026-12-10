@@ -12,6 +12,15 @@ function matchBracketed(text: string, start: number): number {
   return -1;
 }
 
+/** Skip a complete verbatim region (comment or nowiki) starting at pos, if any. */
+function skipVerbatimRegion(text: string, pos: number): number {
+  const comment = text.slice(pos).match(/^<!--[\s\S]*?-->/);
+  if (comment) return pos + comment[0].length;
+  const nowiki = text.slice(pos).match(/^<nowiki>[\s\S]*?<\/nowiki>/i);
+  if (nowiki) return pos + nowiki[0].length;
+  return pos;
+}
+
 function skipWs(text: string, i: number): number {
   while (i < text.length && /\s/.test(text[i])) i++;
   return i;
@@ -284,6 +293,8 @@ export function convertToSfn(text: string, options?: SfnOptions): string {
   {
     let ps = 0;
     while (ps < text.length) {
+      const skipped = skipVerbatimRegion(text, ps);
+      if (skipped > ps) { ps = skipped; continue; }
       const m = text.slice(ps).match(/^\{\{sfn\|/i);
       if (m) {
         const sfnStart = ps + (m.index || 0);
@@ -305,6 +316,8 @@ export function convertToSfn(text: string, options?: SfnOptions): string {
   {
     let ps = 0;
     while (ps < text.length) {
+      const skipped = skipVerbatimRegion(text, ps);
+      if (skipped > ps) { ps = skipped; continue; }
       const op = text.slice(ps).match(/^<ref\b[^>]*>/i);
       if (op && !/\/\s*>$/.test(op[0])) {
         const name = extractRefName(op[0]);
@@ -362,6 +375,15 @@ export function convertToSfn(text: string, options?: SfnOptions): string {
   }
 
   while (i < text.length) {
+    // ---- Skip verbatim regions — never convert cite templates inside comments/nowiki ----
+    const skipped = skipVerbatimRegion(text, i);
+    if (skipped > i) {
+      flushPending();
+      out.push(text.slice(i, skipped));
+      i = skipped;
+      continue;
+    }
+
     // ---- Self-closing ref: <ref name="X" /> ----
     const sc = text.slice(i).match(/^<ref\b[^>]*\/>/i);
     if (sc) {

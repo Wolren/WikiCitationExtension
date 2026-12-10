@@ -126,7 +126,7 @@ const DEFAULTS: StorageSettings = {
   skip_org_authors: true,
   sfn_page_conflict: "rp",
   cache_ttl_hours: 168,
-  max_retries: 2,
+  max_retries: 0,
   crossref_email: "",
   ncbi_api_key: "",
   semantic_scholar_api_key: "",
@@ -201,7 +201,7 @@ async function collectSettings(): Promise<StorageSettings> {
     skip_org_authors: checked("skip_org_authors"),
     sfn_page_conflict: val("sfn_page_conflict") as "rp" | "both" | "cite",
     cache_ttl_hours: (() => { const n = parseInt(val("cache_ttl_hours"), 10); return isNaN(n) ? 168 : Math.max(1, n); })(),
-    max_retries: (() => { const n = parseInt(val("max_retries"), 10); return isNaN(n) ? 2 : Math.max(0, n); })(),
+    max_retries: (() => { const n = parseInt(val("max_retries"), 10); return isNaN(n) ? 0 : Math.max(0, n); })(),
     crossref_email: val("crossref_email"),
     ncbi_api_key: val("ncbi_api_key"),
     semantic_scholar_api_key: val("semantic_scholar_api_key"),
@@ -232,7 +232,7 @@ function loadSettings(s: Partial<StorageSettings>): void {
   setChecked("skip_org_authors", !!s.skip_org_authors);
   setVal("sfn_page_conflict", s.sfn_page_conflict || "rp");
   setVal("cache_ttl_hours", String(s.cache_ttl_hours ?? 168));
-  setVal("max_retries", String(s.max_retries ?? 2));
+  setVal("max_retries", String(s.max_retries ?? 0));
   setVal("crossref_email", s.crossref_email || "");
   setVal("ncbi_api_key", s.ncbi_api_key || "");
   setVal("semantic_scholar_api_key", s.semantic_scholar_api_key || "");

@@ -81,8 +81,6 @@ export function parseParams(body: string): Record<string, string> {
     if (ch === "|" && bracketDepth === 0) {
       if (currentKey && inVal) {
         addParam(currentKey, currentVal);
-      } else if (currentKey && !inVal && currentKey.trim()) {
-        params[currentKey.trim().toLowerCase()] = "";
       }
       currentKey = "";
       currentVal = "";
@@ -119,7 +117,9 @@ export function parseParams(body: string): Record<string, string> {
 export function extractDoiFromUrl(url: string): string | null {
   if (!url) return null;
   const m = url.match(/https?:\/\/(?:dx\.)?doi\.org\/(10\.\S+)/i);
-  return m ? m[1] : null;
+  if (!m) return null;
+  // Strip trailing punctuation that isn't part of the DOI (per MOS: "see DOI.")
+  return m[1].replace(/[.,;:)\]}>]+$/, "");
 }
 
 export function isValidDoi(doi: string): boolean {

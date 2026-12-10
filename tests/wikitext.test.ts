@@ -167,3 +167,17 @@ describe("isValidDoi", () => {
     expect(isValidDoi("10.1038/nature12373")).toBe(true);
   });
 });
+
+describe("extractDoiFromUrl trailing punctuation", () => {
+  it("strips trailing punctuation that is not part of the DOI", () => {
+    expect(extractDoiFromUrl("https://doi.org/10.1000/xyz).")).toBe("10.1000/xyz");
+    expect(extractDoiFromUrl("https://doi.org/10.1000/xyz,")).toBe("10.1000/xyz");
+    expect(extractDoiFromUrl("https://doi.org/10.1000/xyz;")).toBe("10.1000/xyz");
+    expect(extractDoiFromUrl("https://doi.org/10.1000/xyz:")).toBe("10.1000/xyz");
+    expect(extractDoiFromUrl("https://doi.org/10.1000/xyz]")).toBe("10.1000/xyz");
+  });
+
+  it("keeps internal punctuation intact", () => {
+    expect(extractDoiFromUrl("https://doi.org/10.1000/xyz.123")).toBe("10.1000/xyz.123");
+  });
+});

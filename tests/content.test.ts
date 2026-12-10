@@ -26,6 +26,7 @@ import {
   templateTypeFor, formatBody, formatRefName,
   escapeHtml, escapeRe, processWikitext, buildPreservedBody,
 } from "../src/content";
+import { _clearMemoryCache } from "../src/lib/api";
 
 const mockFetch = vi.fn();
 let originalFetch: typeof globalThis.fetch;
@@ -43,6 +44,7 @@ beforeEach(() => {
   mockFetch.mockReset();
   globalThis.fetch = mockFetch;
   document.body.innerHTML = "";
+  _clearMemoryCache();
 });
 
 function mockOkResponse(data: unknown) {

@@ -1,4 +1,4 @@
-import { fetchCrossref, fetchNCBISummary, fetchArXiv, fetchOpenLibrary, fetchDataCite, fetchUnpaywall, searchNCBIPmid, searchNCBIPmc, searchCrossrefByTitle } from "./api";
+import { fetchCrossref, fetchNCBISummary, fetchArXiv, fetchOpenLibrary, fetchDataCite, fetchUnpaywall, searchNCBIPmid, searchNCBIPmc, searchCrossrefByTitle, crossrefEmailConfigured } from "./api";
 import type { DataCiteResult } from "./api";
 import { normalizeDate } from "./dates";
 import { fixIsbn } from "./cleanup";
@@ -115,13 +115,25 @@ function hasAllCoreFields(params: Record<string, string>): boolean {
 
 export async function expandCitation(
   citation: { template: string; params: Record<string, string>; raw: string },
-  options: { templateType?: string; force?: boolean; mode?: "incremental" | "force" }
-): Promise<{ params: Record<string, string>; changes: string[] }> {
+  options: { templateType?: string; force?: boolean; mode?: "incremental" | "force" },
+  signal?: AbortSignal
+): Promise<{
+  params: Record<string, string>;
+  changes: string[];
+  /** Author list from the Crossref/DataCite response, when present. Lets the
+   *  authors stage reuse it instead of re-hitting the same Crossref URL. */
+  crossrefAuthors?: [string, string][] | null;
+  /** NCBI lookups already attempted here. The ids stage skips repeating them:
+   *  a miss would fire the byte-identical esearch twice per citation. */
+  lookedUpPmid?: boolean;
+  lookedUpPmc?: boolean;
+}> {
   const params = { ...citation.params };
   const changes: string[] = [];
   const force = options.force || options.mode === "force";
   const fill = (k: string) => force || !params[k]?.trim();
 
+  if (signal?.aborted) return { params, changes };
   if (!force && hasAllCoreFields(params)) return { params, changes };
 
   let doi = params.doi?.trim() || null;
@@ -137,13 +149,24 @@ export async function expandCitation(
 
   const wikiLang = detectWikiLanguage();
 
+  let crossrefAuthors: [string, string][] | null = null;
+  let lookedUpPmid = false;
+  let lookedUpPmc = false;
+
   if (doi) {
-    // Fire independent API calls in parallel for DOI expansion
+    // Only fire the APIs that can fill a missing field — no unconditional fanout.
+    // DataCite only matters as a fallback when core fields are absent, or for
+    // language detection on non-English wikis. Unpaywall requires a real email.
+    const needDataCite =
+      (wikiLang !== "en" && !params.language) || !params.title || !params.date || !params.publisher;
+    const needPmid = !params.pmid;
     const [crossrefResult, dataCiteResult, pmidResult, unpaywallResult] = await Promise.allSettled([
-      fetchCrossref(doi),
-      fetchDataCite(doi).catch(() => null),
-      searchNCBIPmid(doi),
-      fetchUnpaywall(doi),
+      fetchCrossref(doi, signal),
+      needDataCite ? fetchDataCite(doi, signal).catch(() => null) : Promise.resolve(null),
+      needPmid ? searchNCBIPmid(doi, signal) : Promise.resolve(null),
+      !params["url"] && !params["doi-access"] && crossrefEmailConfigured()
+        ? fetchUnpaywall(doi, signal)
+        : Promise.resolve(null),
     ]);
 
     // Process CrossRef/DataCite metadata (whichever resolved first)
@@ -164,6 +187,9 @@ export async function expandCitation(
       if (extra["DOI"] && fill("doi")) { params.doi = extra["DOI"]; changes.push("expanded-doi"); }
       if (extra.ISSN?.[0] && fill("issn")) { params.issn = extra.ISSN[0]; changes.push("expanded-issn"); }
       if (extra.author?.length && fill("author1")) { const a = fmtAuthors(extra.author); if (a) { params.author1 = a; changes.push("expanded-authors"); } }
+      if (extra.author?.length) {
+        crossrefAuthors = extra.author.map((a: { family?: string; given?: string }) => [(a.family ?? "").trim(), (a.given ?? "").trim()] as [string, string]);
+      }
       if (extra.type && fill("type")) {
         const ct = crossrefTypeToCite(extra.type);
         if (ct) { params["_template_hint"] = ct; changes.push("expanded-type"); }
@@ -183,6 +209,7 @@ export async function expandCitation(
     }
 
     // Handle PMID search result (parallel, no dependency on crossref)
+    if (needPmid) lookedUpPmid = true;
     if (!params.pmid && pmidResult.status === 'fulfilled' && pmidResult.value) {
       params.pmid = pmidResult.value;
       changes.push("found-pmid");
@@ -190,9 +217,10 @@ export async function expandCitation(
 
     // PMC search depends on PMID — only fires when that's available
     const foundPmidValue = pmidResult.status === 'fulfilled' ? pmidResult.value : null;
-    if (!params.pmc && (params.pmid || foundPmidValue)) {
+    if (!params.pmc && (params.pmid || foundPmidValue) && !signal?.aborted) {
+      lookedUpPmc = true;
       const pmidToUse = params.pmid || foundPmidValue!;
-      const foundPmc = await searchNCBIPmc(pmidToUse);
+      const foundPmc = await searchNCBIPmc(pmidToUse, signal);
       if (foundPmc) { params.pmc = foundPmc; changes.push("found-pmc"); }
     }
 
@@ -208,8 +236,8 @@ export async function expandCitation(
     }
   }
 
-  if (pmid) {
-    const data = await fetchNCBISummary(pmid);
+  if (pmid && (fill("title") || fill("date") || fill("journal") || fill("pages")) && !signal?.aborted) {
+    const data = await fetchNCBISummary(pmid, signal);
     if (data) {
       if (data.title && fill("title")) { params.title = data.title; changes.push("expanded-title"); }
       if (data.source && fill("journal")) { params.journal = cleanJournal(data.source); changes.push("expanded-journal"); }
@@ -226,14 +254,15 @@ export async function expandCitation(
     }
   }
 
-  if (arxiv) {
-    const data = await fetchArXiv(arxiv);
+  if (arxiv && (fill("title") || fill("date") || fill("doi")) && !signal?.aborted) {
+    const data = await fetchArXiv(arxiv, signal);
     if (data) {
       if (data.title && fill("title")) { params.title = data.title; changes.push("expanded-title"); }
       if (data.doi && fill("doi")) {
         params.doi = data.doi; changes.push("expanded-doi");
-        if (!params.pmid) {
-          const foundPmid = await searchNCBIPmid(data.doi);
+        if (!params.pmid && !signal?.aborted) {
+          lookedUpPmid = true;
+          const foundPmid = await searchNCBIPmid(data.doi, signal);
           if (foundPmid) { params.pmid = foundPmid; changes.push("found-pmid"); }
         }
       }
@@ -241,18 +270,18 @@ export async function expandCitation(
     }
   }
 
-  if (isbn) {
-    const data = await fetchOpenLibrary(isbn);
+  if (isbn && (fill("title") || fill("publisher")) && !signal?.aborted) {
+    const data = await fetchOpenLibrary(isbn, signal);
     if (data) {
       if (data.title && fill("title")) { params.title = data.title; changes.push("expanded-title"); }
       if (data.publishers?.length && fill("publisher")) { params.publisher = cleanPublisher(data.publishers.join(", ")); changes.push("expanded-publisher"); }
     }
   }
 
-  if (!doi && !pmid && !arxiv && !isbn && params.title) {
-    const foundDoi = await searchCrossrefByTitle(params.title);
+  if (!doi && !pmid && !arxiv && !isbn && params.title && !signal?.aborted) {
+    const foundDoi = await searchCrossrefByTitle(params.title, signal);
     if (foundDoi) { params.doi = foundDoi; changes.push("found-doi-by-title"); }
   }
 
-  return { params, changes };
+  return { params, changes, crossrefAuthors, lookedUpPmid, lookedUpPmc };
 }
